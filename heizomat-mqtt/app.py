@@ -17,7 +17,10 @@ from itertools import chain
 import paho.mqtt.client as mqtt
 
 from heizomat.sensors import ENUM_FALLBACK, boiler_sensors, main_sensors, sensor_dict, setpoint_sensors
-from heizomat.vnc import capture_hmi, shutdown_running, switch_off_from_rgg
+import cv2
+
+from heizomat import vnc
+from heizomat.vnc import capture_hmi, read_meldungen_now, shutdown_running, switch_off_from_rgg
 from heizomat.ocr import crop_and_ocr, last_raw_text
 
 # ----------------------------------------------------------------------
@@ -60,6 +63,14 @@ HA_STATUS_TOPIC = f"{HA_DISCOVERY_PREFIX}/status"
 CMD_OFF_TOPIC = f"{MQTT_TOPIC}/cmd/off_from_rgg"
 CMD_SHUTDOWN_TOPIC = f"{MQTT_TOPIC}/cmd/shutdown"
 CMD_RESULT_TOPIC = f"{MQTT_TOPIC}/cmd/result"
+# Read-only: opens the Meldungen popup via the alarm indicator, reads it, closes it.
+CMD_MELDUNGEN_TOPIC = f"{MQTT_TOPIC}/cmd/read_meldungen"
+MELDUNGEN_TOPIC = f"{MQTT_TOPIC}/meldungen"
+MELDUNGEN_IMAGE_TOPIC = f"{MQTT_TOPIC}/meldungen/bild"
+MELDUNG_EVENT_TOPIC = f"{MQTT_TOPIC}/meldungen/event"
+MELDUNG_EVENT_TYPES = ["fehler", "warnung", "meldung"]
+
+mqtt_client = None
 
 
 # ----------------------------------------------------------------------
@@ -82,6 +93,7 @@ def on_connect(client, userdata, flags, reason_code, properties=None):
         client.subscribe(HA_STATUS_TOPIC, qos=1)
         client.subscribe(CMD_OFF_TOPIC, qos=1)
         client.subscribe(CMD_SHUTDOWN_TOPIC, qos=1)
+        client.subscribe(CMD_MELDUNGEN_TOPIC, qos=1)
     else:
         logger.error(f"MQTT Connection failed: {reason_code}")
 
@@ -105,6 +117,7 @@ def on_message(client, userdata, msg):
     actions = {
         CMD_OFF_TOPIC: ("off_from_rgg", switch_off_from_rgg),
         CMD_SHUTDOWN_TOPIC: ("shutdown", shutdown_running),
+        CMD_MELDUNGEN_TOPIC: ("read_meldungen", read_meldungen_now),
     }
     if msg.topic in actions:
         if msg.retain:
@@ -116,6 +129,50 @@ def on_message(client, userdata, msg):
     if msg.topic == HA_STATUS_TOPIC and msg.payload == b"online":
         send_ha_discovery(client)
         client.publish(AVAILABILITY_TOPIC, PAYLOAD_AVAILABLE, qos=1, retain=True)
+
+
+def _event_type(typ):
+    low = (typ or "").lower()
+    if low.startswith("fehler"):
+        return "fehler"
+    if low.startswith("warnung"):
+        return "warnung"
+    return "meldung"
+
+
+def publish_meldungen(info):
+    """Callback from vnc.py after every Meldungen read (poll or command)."""
+    client = mqtt_client
+    if client is None:
+        return
+    now = datetime.datetime.now().isoformat(timespec="seconds")
+    fields = ("typ", "nr", "text", "hmi_zeit")
+    rows = [{k: r[k] for k in fields} for r in info["rows"] if r["ok"]]
+    payload = {
+        "anzahl": len(rows),
+        "fehler": sum(1 for r in rows if _event_type(r["typ"]) == "fehler"),
+        "meldungen": rows,
+        "text": "; ".join(f"{r['typ']} {r['nr']}: {r['text']}" for r in rows) or "keine",
+        "gelesen": now,
+        "quelle": info["source"],
+    }
+    modes = info.get("modes") or {}
+    if modes:
+        payload["betriebsart"] = modes.get("Betriebsart")
+        payload["betriebszustand"] = modes.get("Betriebszustand")
+    client.publish(MELDUNGEN_TOPIC, json.dumps(payload, ensure_ascii=False), qos=1, retain=True)
+
+    img = info.get("img")
+    if img is not None:
+        ok, png = cv2.imencode(".png", img)
+        if ok:
+            client.publish(MELDUNGEN_IMAGE_TOPIC, png.tobytes(), qos=1, retain=True)
+
+    for r in info["new"]:
+        client.publish(MELDUNG_EVENT_TOPIC, json.dumps(
+            {"event_type": _event_type(r["typ"]), "typ": r["typ"], "nr": r["nr"],
+             "text": r["text"], "hmi_zeit": r["hmi_zeit"], "gesehen": now},
+            ensure_ascii=False), qos=1)
 
 
 def on_disconnect(client, userdata, flags, reason_code, properties=None):
@@ -177,11 +234,60 @@ def send_ha_discovery(client):
         retain=True,
     )
 
+    device = {"identifiers": [prefix], "name": prefix}
+    availability = {
+        "availability_topic": AVAILABILITY_TOPIC,
+        "payload_available": PAYLOAD_AVAILABLE,
+        "payload_not_available": PAYLOAD_NOT_AVAILABLE,
+    }
+    extra_entities = {
+        ("button", "meldungen_auslesen"): {
+            "name": "Meldungen auslesen",
+            "command_topic": CMD_MELDUNGEN_TOPIC,
+            "payload_press": "press",
+            "icon": "mdi:alert-circle-check-outline",
+        },
+        ("sensor", "meldungen"): {
+            "name": "Anstehende Meldungen",
+            "state_topic": MELDUNGEN_TOPIC,
+            "value_template": "{{ value_json.anzahl }}",
+            "json_attributes_topic": MELDUNGEN_TOPIC,
+            "state_class": "measurement",
+            "icon": "mdi:alert-outline",
+        },
+        ("event", "meldung"): {
+            "name": "Meldung",
+            "state_topic": MELDUNG_EVENT_TOPIC,
+            "event_types": MELDUNG_EVENT_TYPES,
+            "icon": "mdi:alert-decagram-outline",
+        },
+        ("image", "meldungen_bild"): {
+            "name": "Meldungen Bild",
+            "image_topic": MELDUNGEN_IMAGE_TOPIC,
+            "content_type": "image/png",
+        },
+    }
+    for (component, obj_id), cfg in extra_entities.items():
+        client.publish(
+            f"{HA_DISCOVERY_PREFIX}/{component}/{prefix}/{obj_id}/config",
+            json.dumps({
+                **cfg,
+                "default_entity_id": f"{component}.{prefix}_{obj_id}",
+                "unique_id": f"{prefix}_{obj_id}",
+                **availability,
+                "device": device,
+            }, ensure_ascii=False),
+            qos=1,
+            retain=True,
+        )
+
 
 # ----------------------------------------------------------------------
 # MAIN
 # ----------------------------------------------------------------------
 def main():
+    global mqtt_client
+    vnc.on_meldungen = publish_meldungen
     mqtt_client = mqtt.Client(
         mqtt.CallbackAPIVersion.VERSION2, client_id="heizomat_vnc_monitor"
     )

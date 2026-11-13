@@ -8,6 +8,7 @@ import time
 import cv2
 
 from .ocr import DEBUG_DIR, DEBUG_OCR, crop_and_ocr, is_area_grey, is_dialog_open, is_screen_blanked
+from . import meldungen
 from .sensors import ENUM_FALLBACK, main_sensors, sollwerte_indicator, uhrzeit_sensor
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,11 @@ OFF_STATE = "Wartung"
 HMI_LOCK = threading.Lock()
 
 _sensors_by_name = {s.name: s for s in main_sensors}
+
+# Set by app.py: called as on_meldungen(result_dict) after every popup read,
+# so new rows reach MQTT from both the poll and the on-demand command.
+on_meldungen = None
+INDICATOR_SETTLE = 1.5
 
 
 def vnc_cmd(actions: list):
@@ -161,6 +167,26 @@ def capture_current_page(filename):
                 shutil.copy(filename, os.path.join(DEBUG_DIR, "_blanked.png"))
             return {}
 
+    # A "Meldungen" popup can be sitting open over either page, covering most
+    # sensor fields and producing a burst of blank/garbage reads. Log its rows,
+    # then dismiss it -- before the colour check, since a Störung (the case we
+    # most want logged) is exactly when the header may not be grey.
+    if is_dialog_open(img):
+        logger.warning("Meldungen dialog open on HMI; reading, then dismissing")
+        _read_open_dialog(img, "poll")
+        if not _close_dialog():
+            return None
+        img = capture(filename)
+        if img is None:
+            return None
+        if is_dialog_open(img):
+            logger.warning("Dialog still open after dismiss attempt; skipping cycle")
+            if DEBUG_OCR:
+                shutil.copy(filename, os.path.join(DEBUG_DIR, "_dialog_blocked.png"))
+            return {}
+    elif not meldungen.indicator_visible(img):
+        _publish_meldungen(meldungen.mark_none_pending("poll"), None, [], "poll")
+
     if not is_area_grey(img):
         logger.info("HMI State: Red/Green detected. Skipping cycle.")
         if DEBUG_OCR:
@@ -175,27 +201,6 @@ def capture_current_page(filename):
     else:
         new_name = "main"
 
-        # A "Meldungen" (warnings) popup can be sitting open over the main
-        # page, covering most sensor fields with a plain white dialog body
-        # and producing a burst of blank/garbage reads across every sensor
-        # underneath it. is_dialog_open() only applies to this page layout
-        # (the boiler/setpoint page's artwork differs), so it's checked here.
-        if is_dialog_open(img):
-            logger.warning("Meldungen dialog appears open on HMI; attempting to dismiss")
-            x, y = DIALOG_CLOSE_BUTTON
-            if not vnc_cmd(["mousemove", str(x), str(y), "click", "1"]):
-                logger.error("Failed to click dialog close button")
-                return None
-            time.sleep(0.5)
-            img = capture(filename)
-            if img is None:
-                return None
-            if is_dialog_open(img):
-                logger.warning("Dialog still open after dismiss attempt; skipping cycle")
-                if DEBUG_OCR:
-                    shutil.copy(filename, os.path.join(DEBUG_DIR, "_dialog_blocked.png"))
-                return {}
-
         img = capture_settled(filename, img)
         if img is None:
             return None
@@ -206,6 +211,75 @@ def capture_current_page(filename):
         shutil.copy(filename, os.path.join(DEBUG_DIR, f"_{new_name}.png"))
 
     return result_dict
+
+
+def _close_dialog():
+    x, y = DIALOG_CLOSE_BUTTON
+    if not vnc_cmd(["mousemove", str(x), str(y), "click", "1"]):
+        logger.error("Failed to click dialog close button")
+        return False
+    time.sleep(0.5)
+    return True
+
+
+def _publish_meldungen(diff, img, rows, source, extra=None):
+    new, gone = diff
+    if on_meldungen is None:
+        return
+    try:
+        on_meldungen({"rows": rows, "new": new, "gone": gone, "img": img,
+                      "source": source, **(extra or {})})
+    except Exception:
+        logger.exception("on_meldungen callback failed")
+
+
+def _read_open_dialog(img, source, extra=None):
+    rows = meldungen.read_rows(img)
+    diff = meldungen.record(rows, img, source)
+    _publish_meldungen(diff, img, rows, source, extra)
+    return rows
+
+
+def read_meldungen_now(source="befehl"):
+    """On-demand read (e.g. right after a Störung e-mail): wake the panel,
+    open the Meldungen popup via the alarm indicator if it isn't already
+    open, read + log it, close it, and read the operating mode from the
+    page underneath. Only ever taps dead space, the indicator and the
+    popup's close button. Returns (ok, message)."""
+    with HMI_LOCK:
+        img = capture("meldungen.png")
+        if img is not None and is_screen_blanked(img):
+            if not wake_screen():
+                return False, "Aufwecken des HMI fehlgeschlagen"
+            img = capture("meldungen.png")
+        if img is None:
+            return False, "HMI-Bild nicht lesbar"
+
+        opened = is_dialog_open(img)
+        if not opened:
+            if not meldungen.indicator_visible(img):
+                _publish_meldungen(meldungen.mark_none_pending(source), None, [], source)
+                return True, "Keine anstehenden Meldungen (kein Warndreieck)"
+            x, y = meldungen.INDICATOR_TAP
+            if not vnc_cmd(["mousemove", str(x), str(y), "click", "1"]):
+                return False, "Tippen auf das Warndreieck fehlgeschlagen"
+            time.sleep(INDICATOR_SETTLE)
+            img = capture("meldungen.png")
+            if img is None or not is_dialog_open(img):
+                return False, "Meldungsfenster ging nicht auf"
+
+        rows = meldungen.read_rows(img)
+        dialog_img = img
+        modes = {}
+        if _close_dialog():
+            page = capture("meldungen_page.png")
+            if page is not None and not is_dialog_open(page) and not check_sollwerte_page(page):
+                modes = _read_modes(page)
+
+        diff = meldungen.record(rows, dialog_img, source)
+        _publish_meldungen(diff, dialog_img, rows, source, {"modes": modes})
+        summary = "; ".join(f"{r['typ']} {r['nr']}: {r['text']}" for r in rows) or "Fenster leer"
+        return True, summary
 
 
 def _read_modes(img):

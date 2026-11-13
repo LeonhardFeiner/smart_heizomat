@@ -128,31 +128,33 @@ def crop_and_ocr(cv_img, sensor_config: SensorConfig):
     return result
 
 
-def is_dialog_open(img, rect=(380, 200, 60, 60)):
-    """Checks the boiler firebox graphic on the "main" page -- a fixed patch
-    of the display that is always richly colored (red/orange fire artwork) in
-    every normal state. A "Meldungen" (warnings) popup renders as a plain
-    white dialog body on top of the page and covers this exact area, so a
-    near-white/desaturated reading here means the popup is open and every
-    sensor crop underneath it would read blank. Only meaningful on the "main"
-    page layout (the "boiler"/"setpoint" page has different artwork here)."""
-    x, y, w, h = rect
-
+def is_dialog_open(img):
+    """Detects the "Meldungen" (warnings) popup by its chrome: a uniform
+    slate-grey title bar (y 64-84) above a lavender table header (y 98-114).
+    Neither depends on the rows listed, unlike the earlier check of a white
+    patch mid-dialog, which missed every popup with 3+ rows (their text covers
+    that patch) -- 43 of 56 popups in the 2026-08..11 anomaly captures, incl.
+    the 2026-11-09 Störung, whose open popup then garbled every sensor."""
     if img is None:
         return False
 
-    crop = img[y : y + h, x : x + w]
-    hsv_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    avg_saturation = np.mean(hsv_crop[:, :, 1])
-    avg_value = np.mean(hsv_crop[:, :, 2])
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    title = hsv[64:84, 80:680]
+    header = hsv[98:114, 320:720]
 
     if DEBUG_OCR:
-        cv2.imwrite(os.path.join(DEBUG_DIR, "_dialog_check.png"), crop)
         logger.info(
-            f"Dialog Check: Avg Saturation={avg_saturation:.2f}, Avg Value={avg_value:.2f}"
+            f"Dialog Check: title S={title[:, :, 1].mean():.0f} V={title[:, :, 2].mean():.0f} "
+            f"std={title[:, :, 2].std():.1f}; header S={header[:, :, 1].mean():.0f} V={header[:, :, 2].mean():.0f}"
         )
 
-    return avg_saturation < 10 and avg_value > 240
+    return (
+        40 < title[:, :, 1].mean() < 90
+        and 60 < title[:, :, 2].mean() < 110
+        and title[:, :, 2].std() < 10
+        and 40 < header[:, :, 1].mean() < 90
+        and header[:, :, 2].mean() > 170
+    )
 
 
 def is_screen_blanked(img, threshold=15):

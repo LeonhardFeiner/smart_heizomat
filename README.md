@@ -87,6 +87,15 @@ mosquitto_sub -h <broker> -u <user> -P <pass> -t 'homeassistant/sensor/hackschni
 mosquitto_pub -h <broker> -u <user> -P <pass> -t 'homeassistant/sensor/hackschnitzel/<old_sensor>/config' -n -r
 ```
 
+## Meldungen (alarm) log
+
+The HMI's "Meldungen" popup only lists alarms that are **currently pending** -- acknowledged ones vanish -- so the bridge builds the history itself (`heizomat/meldungen.py`):
+
+- Whenever a poll finds the popup open, its rows (Typ, Nr, HMI time, Text) are OCR'd and logged *before* it's dismissed (also when the header is red/green). No alarm indicator (the triangle box at the right edge) = nothing pending.
+- `heizomat/hackschnitzel/cmd/read_meldungen` (HA button "Meldungen auslesen"): wake the panel, tap the alarm indicator, read, close, read the operating mode. Read-only taps only. HA's Störung-mail automation sends this and puts the result + screenshot into its push.
+- Log: `debug_crops/meldungen/meldungen.jsonl` -- one record per `neu` / `weg` / `unlesbar`, with the HMI's own timestamp (`hmi_zeit`; the panel clock runs ~25 min slow) and the Pi's `gesehen`; screenshot of each sighting with new rows next to it; `active.json` = last pending set.
+- MQTT: `.../meldungen` (retained JSON, HA sensor "Anstehende Meldungen" with the rows as attributes), `.../meldungen/bild` (retained PNG, HA image entity), `.../meldungen/event` (one per new row, HA event entity, types `fehler`/`warnung`/`meldung`).
+
 ## Sensors
 
 The following values are read via OCR:

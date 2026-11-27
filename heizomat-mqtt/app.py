@@ -192,7 +192,10 @@ def send_ha_discovery(client):
             "default_entity_id": f"sensor.{prefix}_{obj_id}",
             "unique_id": f"{prefix}_{obj_id}",
             "state_topic": MQTT_TOPIC,
-            "value_template": f"{{{{ value_json.{sensor.name} }}}}",
+            # Values that fail OCR/range validation are left out of the payload;
+            # an empty render makes HA's MQTT sensor keep its last state (debug log
+            # only) instead of warning "dict object has no attribute" every cycle.
+            "value_template": f"{{{{ value_json.{sensor.name} | default('') }}}}",
             "availability_topic": AVAILABILITY_TOPIC,
             "payload_available": PAYLOAD_AVAILABLE,
             "payload_not_available": PAYLOAD_NOT_AVAILABLE,
